@@ -32,15 +32,26 @@ def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", t).strip("-") or "x"
 
 
+def peak_db(path):
+    """Loudest sample in dBFS (ffmpeg volumedetect)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"],
+                       capture_output=True, text=True, check=True)
+    m = re.search(r"max_volume: (-?[\d.]+) dB", r.stderr)
+    return float(m.group(1)) if m else 0.0
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit(__doc__)
     try:  # only needed here; the package was renamed in piper 1.9
-        from piper_tts import PiperVoice
+        from piper_tts import PiperVoice, SynthesisConfig
     except ImportError:
-        from piper import PiperVoice
+        from piper import PiperVoice, SynthesisConfig
 
     voice = PiperVoice.load(sys.argv[1])
+    # 15 % slower than normal: easier for young children to hear each sound.
+    # noise values are the model card's defaults (steady, not "wobbly").
+    syn = SynthesisConfig(length_scale=1.15, noise_scale=0.5, noise_w_scale=0.333)
     std = json.load(open(os.path.join(ROOT, "data", "standard.json"), encoding="utf-8"))
 
     texts = {}  # normalised -> text to speak
@@ -67,12 +78,19 @@ def main():
             used.add(name)
             wav = os.path.join(tmp, name + ".wav")
             with wave.open(wav, "wb") as w:
-                voice.synthesize_wav(texts[key], w)
+                voice.synthesize_wav(texts[key], w, syn_config=syn)
             mp3 = os.path.join(out_dir, name + ".mp3")
-            # trim silence at both ends so sentences built from clips flow
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", wav, "-af",
-                            "silenceremove=start_periods=1:start_threshold=-50dB,areverse,silenceremove=start_periods=1:start_threshold=-50dB,areverse",
-                            "-ac", "1", "-b:a", "48k", mp3], check=True)
+            # remove rumble, trim silence gently at both ends and leave 40 ms so word onsets
+            # and endings are never cut, then bring every clip to the same peak level
+            trim = ("highpass=f=70,"
+                    "silenceremove=start_periods=1:start_threshold=-55dB,areverse,"
+                    "silenceremove=start_periods=1:start_threshold=-55dB,areverse,"
+                    "adelay=40,apad=pad_dur=0.04")
+            clean = os.path.join(tmp, name + "-c.wav")
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", wav, "-af", trim, clean], check=True)
+            gain = -1.0 - peak_db(clean)
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", clean, "-af", f"volume={gain:.2f}dB",
+                            "-ac", "1", "-b:a", "96k", mp3], check=True)
             mapping[key] = f"lyd/{name}.mp3"
     with open(os.path.join(ROOT, "data", "lyd.json"), "w", encoding="utf-8") as f:
         json.dump(mapping, f, ensure_ascii=False, indent=1, sort_keys=True)
